@@ -16,6 +16,12 @@ DB_PATH = DATA_DIR / "solutions.db"
 
 CLASSIFY_MODEL = os.environ.get("CLASSIFY_MODEL", "claude-haiku-5-5")
 PITCH_MODEL = os.environ.get("PITCH_MODEL", "claude-sonnet-5-5")
+# Rates how well each pitch fits a reporter's beat and area. The old
+# rank_pitches.py used Sonnet; this is a cheap judgment with the location match
+# already computed, so Haiku may be enough. Compare a few runs before settling.
+RANK_MODEL = os.environ.get("RANK_MODEL", "claude-haiku-5-5")
+# Set to 0 to rank with the free rule of thumb only (no AI calls in the rank stage).
+RANK_WITH_CLAUDE = os.environ.get("RANK_WITH_CLAUDE", "1") != "0"
 
 # ClaimBuster scores run from 0 to 1. At or above this, a claim is flagged as
 # "check-worthy". It is a triage cutoff, not a verdict, so tune it.

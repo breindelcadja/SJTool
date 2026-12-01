@@ -1,4 +1,4 @@
-"""Runs the stages in order: search -> classify -> verify -> pitch -> factcheck.
+"""Runs the stages in order: search -> classify -> verify -> pitch -> factcheck -> rank.
 
 The stage logic lives in the original scripts (bskysearch.py,
 classify_solutions.py, make_pitches.py, and the Bluesky verifier through
@@ -11,17 +11,20 @@ import threading
 from collections import Counter
 
 import anthropic
+import requests
 
 import config
 import db
 import factcheck
+import ranking
+import reporter
 import verify
 from bskysearch import BlueskyAccessError, login, search_posts
 from classify_solutions import classify
 from make_pitches import draft_pitch, group_posts, post_id, source_record
 
 log = logging.getLogger("pipeline")
-STAGES = ("search", "classify", "verify", "pitch", "factcheck")
+STAGES = ("search", "classify", "verify", "pitch", "factcheck", "rank")
 RESUME_STAGES = STAGES[1:]   # re-running the search would just re-add the same posts
 
 _active, _lock = set(), threading.Lock()
@@ -58,15 +61,36 @@ def _llm_loop(items, work, save, what):
 
 # --------------------------------------------------------------- stages ---
 def stage_search(run, params, limit):
+    """Run each query in the run's search plan and merge the results by URL.
+    Without a plan (no profile) this is the single query it always was."""
     handle, pw = os.environ.get("BSKY_HANDLE"), os.environ.get("BSKY_APP_PASSWORD")
     token = login(handle, pw) if handle and pw else None
-    try:
-        posts = list(search_posts(
-            params["query"], params.get("max_results", 100), params.get("sort", "latest"),
-            params.get("lang"), params.get("since"), params.get("until"), token))
-    except BlueskyAccessError as e:
-        raise FatalStageError(str(e)) from e
-    return {"found": len(posts), "new": db.add_posts(run["id"], posts), "failed": 0}
+    queries = params.get("queries") or [params["query"]]
+    budget = params.get("max_results", 100)
+    # Each query gets a share of the budget; the merged list is trimmed to it.
+    per_query = budget if len(queries) == 1 else max(10, budget // len(queries))
+    merged, report, failed, last_error = {}, [], 0, None
+    for q in queries:
+        try:
+            found = list(search_posts(q, per_query, params.get("sort", "latest"),
+                                      params.get("lang"), params.get("since"),
+                                      params.get("until"), token))
+        except BlueskyAccessError as e:
+            raise FatalStageError(str(e)) from e
+        except requests.RequestException as e:   # one bad query shouldn't sink the rest
+            failed += 1
+            last_error = e
+            log.warning("search failed for %r: %s", q, e)
+            report.append({"q": q, "found": 0, "error": str(e)})
+            continue
+        fresh = [p for p in found if p["url"] not in merged]
+        merged.update({p["url"]: p for p in fresh})
+        report.append({"q": q, "found": len(found), "unique": len(fresh)})
+    if failed == len(queries) and last_error:
+        raise last_error
+    posts = list(merged.values())[:budget]
+    return {"found": len(posts), "new": db.add_posts(run["id"], posts),
+            "failed": failed, "queries": report}
 
 
 def stage_classify(run, params, limit):
@@ -111,8 +135,9 @@ def stage_pitch(run, params, limit):
     one pitch per group. Posts about an existing pitch's response are added to
     it and the pitch is rewritten."""
     posts = db.solutions_without_pitch(run["id"])
+    posts, held_back = _local_only(posts, params)
     if not posts:
-        return {"pitched": 0, "failed": 0}
+        return {"pitched": 0, "failed": 0, "held_back": held_back}
     client = make_client()
     pitches = db.pitch_list(run["id"])
     try:
@@ -151,7 +176,23 @@ def stage_pitch(run, params, limit):
         by_id[pitch_id] = pitch
         done += 1
     combined = sum(len(m) for m, _ in groups) - len(groups)
-    return {"pitched": done, "failed": failed, "combined": combined}
+    return {"pitched": done, "failed": failed, "combined": combined,
+            "held_back": held_back}
+
+
+def _local_only(posts, params):
+    """Optionally leave out posts that clearly aren't in the reporter's area, so
+    no pitch is paid for them. pitch_scope is "all" (default), "local" (city,
+    county or state named) or "local_or_unknown" (also keeps posts that name no
+    place, which is most of them). Returns (posts to pitch, number held back)."""
+    scope = params.get("pitch_scope", "all")
+    raw = db.get_profile(params.get("profile_id"))
+    if scope == "all" or not raw:
+        return posts, 0
+    area = reporter.normalize_profile(raw)["area"]
+    allowed = set(reporter.LOCAL_TIERS) | ({4} if scope == "local_or_unknown" else set())
+    keep = [p for p in posts if reporter.location_tier(reporter.post_text(p), area)[0] in allowed]
+    return keep, len(posts) - len(keep)
 
 
 def stage_factcheck(run, params, limit):
@@ -173,8 +214,23 @@ def stage_factcheck(run, params, limit):
     return {"checked": done, "failed": failed}
 
 
+def stage_rank(run, params, limit):
+    """Rate this run's pitches for the reporter whose profile started the run.
+    With no profile there is nothing to rank for, so the stage is skipped."""
+    profile_id = params.get("profile_id")
+    if not profile_id or not db.get_profile(profile_id):
+        return {"skipped": "no profile on this run", "failed": 0}
+    if not config.RANK_WITH_CLAUDE:
+        return {"skipped": "RANK_WITH_CLAUDE=0; the feed uses the rule of thumb", "failed": 0}
+    try:
+        return ranking.rank_profile(profile_id, make_client(), run_id=run["id"])
+    except (anthropic.AuthenticationError, anthropic.NotFoundError) as e:
+        raise FatalStageError(f"{type(e).__name__}: {e}") from e
+
+
 STAGE_FUNCS = {"search": stage_search, "classify": stage_classify,
-               "verify": stage_verify, "pitch": stage_pitch, "factcheck": stage_factcheck}
+               "verify": stage_verify, "pitch": stage_pitch, "factcheck": stage_factcheck,
+               "rank": stage_rank}
 
 
 # --------------------------------------------------------------- runner ---

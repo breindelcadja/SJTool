@@ -3,6 +3,7 @@ truth, so every stage can see what the others have done and a run can resume
 after a crash. export.py writes the old CSV files for check_accuracy.py."""
 import json
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -71,6 +72,28 @@ CREATE TABLE IF NOT EXISTS verifications (
   verified_at TEXT NOT NULL,
   PRIMARY KEY (run_id, url)
 );
+-- Reporters' onboarding profiles, stored as the JSON the website saved. They are
+-- turned into beats and a structured area when read (see reporter.py), so the
+-- vocabulary can change without migrating this table.
+CREATE TABLE IF NOT EXISTS profiles (
+  id TEXT PRIMARY KEY,
+  data TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+-- How relevant each pitch is to each reporter. The fingerprints record what the
+-- rating was based on, so it is redone only when the profile or the pitch changes.
+CREATE TABLE IF NOT EXISTS rankings (
+  profile_id TEXT NOT NULL,
+  run_id INTEGER NOT NULL,
+  pitch_id TEXT NOT NULL,
+  relevance TEXT NOT NULL,
+  reason TEXT,
+  profile_fp TEXT NOT NULL,
+  pitch_fp TEXT NOT NULL,
+  ranked_at TEXT NOT NULL,
+  PRIMARY KEY (profile_id, run_id, pitch_id)
+);
 """
 
 # Tiers the verifier keeps away from reporters. These posts get no pitch.
@@ -112,6 +135,29 @@ def init_db():
         # Pitches from before pitch_sources existed came from one post each.
         c.execute("INSERT OR IGNORE INTO pitch_sources (run_id, pitch_url, url) "
                   "SELECT run_id, url, url FROM pitches")
+
+
+# ------------------------------------------------------------- profiles ---
+def save_profile(raw, profile_id=None):
+    """Create or update a profile. The ID is the one the website saved, if it
+    sent one; otherwise a new one is made. Returns the ID."""
+    raw = {k: v for k, v in dict(raw).items() if k != "id"}
+    profile_id = (profile_id or "").strip() or f"p-{uuid.uuid4().hex[:12]}"
+    with connect() as c:
+        c.execute(
+            "INSERT INTO profiles (id, data, created_at, updated_at) VALUES (?,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+            (profile_id, json.dumps(raw, ensure_ascii=False), now(), now()))
+    return profile_id
+
+
+def get_profile(profile_id):
+    """The raw profile as saved (with its id), or None."""
+    if not profile_id:
+        return None
+    with connect() as c:
+        row = c.execute("SELECT * FROM profiles WHERE id=?", (profile_id,)).fetchone()
+    return {**json.loads(row["data"]), "id": row["id"]} if row else None
 
 
 # ----------------------------------------------------------------- runs ---
@@ -330,3 +376,48 @@ def get_pitches(run_id, rating=None):
     return [{"url": p["url"], "pitch_id": p["pitch_id"], "pitch": json.loads(p["data"]),
              "factchecked_at": p["factchecked_at"], "factchecks": by_url.get(p["url"], [])}
             for p in pitches]
+
+
+# -------------------------------------------------------- feed and ranking ---
+def feed_pitches(include_run_id=None):
+    """Every pitch from finished runs, newest run first, with the verifier's best
+    tier for its posts. A pitch built from the same first post in more than one
+    run appears once, from the newest run. include_run_id adds a run that is
+    still in progress (the rank stage runs before its own run is marked done)."""
+    with connect() as c:
+        rows = c.execute(
+            "SELECT p.run_id, p.url, p.pitch_id, p.data, p.factchecked_at "
+            "FROM pitches p JOIN runs r ON r.id=p.run_id "
+            "WHERE r.status IN ('done','partial') OR r.id=? ORDER BY p.run_id DESC",
+            (include_run_id if include_run_id is not None else -1,)).fetchall()
+        tiers = {(v["run_id"], v["url"]): v["tier"]
+                 for v in c.execute("SELECT run_id, url, tier FROM verifications")}
+    seen, out = set(), []
+    for r in rows:
+        if r["url"] in seen:
+            continue
+        seen.add(r["url"])
+        pitch = json.loads(r["data"])
+        urls = [s["url"] for s in pitch.get("sources", [])] or [r["url"]]
+        out.append({"run_id": r["run_id"], "url": r["url"], "pitch_id": r["pitch_id"],
+                    "pitch": pitch, "factchecked_at": r["factchecked_at"],
+                    "tiers": [tiers[(r["run_id"], u)] for u in urls if (r["run_id"], u) in tiers]})
+    return out
+
+
+def get_rankings(profile_id):
+    """{(run_id, pitch_id): row} for one reporter."""
+    with connect() as c:
+        rows = c.execute("SELECT * FROM rankings WHERE profile_id=?", (profile_id,)).fetchall()
+    return {(r["run_id"], r["pitch_id"]): dict(r) for r in rows}
+
+
+def save_rankings(profile_id, rows):
+    """rows: dicts with run_id, pitch_id, relevance, reason, profile_fp, pitch_fp."""
+    with connect() as c:
+        for r in rows:
+            c.execute(
+                "INSERT OR REPLACE INTO rankings (profile_id, run_id, pitch_id, relevance, "
+                "reason, profile_fp, pitch_fp, ranked_at) VALUES (?,?,?,?,?,?,?,?)",
+                (profile_id, r["run_id"], r["pitch_id"], r["relevance"], r.get("reason"),
+                 r["profile_fp"], r["pitch_fp"], now()))

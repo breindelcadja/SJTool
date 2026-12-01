@@ -58,3 +58,25 @@ a job queue (RQ/Celery) if runs get long or numerous.
 
 # Command to run: Cheapest first test (search + classify only, no pitches, no ClaimBuster):
     python3 run_search.py dengue --query '"dengue response"' --max 50 --stages search classify
+
+
+## Personalized search and feed
+
+A reporter's onboarding profile (beats, area, publication) is saved with
+`POST /profile` and used three ways:
+
+1. **Search plan.** `POST /runs` with `profile_id` (or `profile`) searches the topic
+   plus the topic in the reporter's city and county, merged by URL. Add
+   `expand_beats` to also search beat terms in their place (finds more, mostly
+   off-topic). The queries used are in the run's `stage_results.search.queries`.
+2. **Location tiers** (`reporter.py`): city, county, state, country, no place
+   named, or somewhere else (including a same-name town in another state).
+   `pitch_scope: "local"` skips pitching posts outside the area.
+3. **Rank stage** (`ranking.py`): Claude rates beat fit using the computed tier;
+   `GET /feed?profile_id=...` orders local pitches first. Without ratings
+   (`RANK_WITH_CLAUDE=0`) the feed uses a free rule of thumb.
+
+Test: `python test_personalization.py` (offline). CLI:
+`python run_search.py dengue --profile-file me.json --pitch-scope local`.
+Limits: tiers need a place name in the text, and nearby places (a suburb, the big
+city next door) count as "no place named" until aliases are added.

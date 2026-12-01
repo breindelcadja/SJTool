@@ -11,10 +11,13 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
 
+import config
 import db
 import export
 import factcheck
 import pipeline
+import ranking
+import reporter
 
 logging.basicConfig(level=logging.INFO)
 
@@ -38,10 +41,33 @@ class RunRequest(BaseModel):
     since: Optional[str] = None
     until: Optional[str] = None
     limit: Optional[int] = Field(None, ge=1, description="Cap items per stage (test runs)")
+    # Personalization. Send the profile the website saved (profile_id), or the
+    # profile itself (profile) and it is saved for you. Either way the search
+    # adds the reporter's place to the queries and the run is ranked for them.
+    profile_id: Optional[str] = None
+    profile: Optional[dict] = None
+    expand_beats: bool = Field(False, description="Also search the reporter's beat "
+                               "terms in their place, without the topic (finds more, "
+                               "but most of it is off-topic)")
+    max_queries: int = Field(8, ge=1, le=12)
+    pitch_scope: Literal["all", "local", "local_or_unknown"] = Field(
+        "all", description="Only write pitches for posts in the reporter's area")
+
+
+class ProfileRequest(BaseModel):
+    """What onboarding saves (see static/onboarding/app.js)."""
+    id: Optional[str] = None
+    name: str = ""
+    email: Optional[str] = None
+    beat: str = ""
+    area: str = Field(min_length=1)
+    area_details: dict = {}
+    publication: str = ""
+    publication_details: dict = {}
 
 
 class ResumeRequest(BaseModel):
-    stages: Optional[list[Literal["search", "classify", "verify", "pitch", "factcheck"]]] = None
+    stages: Optional[list[Literal["search", "classify", "verify", "pitch", "factcheck", "rank"]]] = None
     limit: Optional[int] = Field(None, ge=1)
 
 
@@ -80,8 +106,22 @@ def create_run(req: RunRequest, background: BackgroundTasks):
     if MAX_POSTS_CAP is not None:
         req.max_results = min(req.max_results, MAX_POSTS_CAP)
     req.limit = _capped_limit(req.limit)
-    params = req.model_dump()
+    params = req.model_dump(exclude={"profile"})
     params["query"] = req.query or req.topic
+
+    # Find or save the reporter's profile. An unknown profile_id is ignored
+    # (the run still happens, just not personalized): the website may hold an ID
+    # that came from another backend.
+    raw = db.get_profile(req.profile_id)
+    if req.profile:
+        params["profile_id"] = db.save_profile(req.profile, req.profile.get("id") or req.profile_id)
+        raw = db.get_profile(params["profile_id"])
+    elif not raw:
+        params["profile_id"] = None
+    plan = reporter.build_search_plan(
+        params["query"], reporter.normalize_profile(raw) if raw else None,
+        req.max_queries, req.expand_beats)
+    params["plan"], params["queries"] = plan, [item["q"] for item in plan]
     run_id = db.create_run(req.topic, params)
     background.add_task(pipeline.run_pipeline, run_id, pipeline.STAGES, req.limit)
     return {"run_id": run_id, "status": "queued"}
@@ -155,6 +195,54 @@ def get_pitch(run_id: int, pitch_id: str):
         if item["pitch_id"] == pitch_id:
             return _pitch_view(item, True, db.verifications_by_url(run_id))
     raise HTTPException(404, f"No pitch {pitch_id} in run {run_id}")
+
+
+# ------------------------------------------------------------ reporters ---
+@app.post("/profile")
+def save_profile(req: ProfileRequest):
+    """Save (or update, if id is given) a reporter's onboarding profile."""
+    raw = req.model_dump(exclude={"id"})
+    return {"id": db.save_profile(raw, req.id)}
+
+
+@app.get("/profile/{profile_id}")
+def get_profile(profile_id: str):
+    """How the backend reads a profile: beats with their search terms and the
+    area split into city, county, state and country. The email is left out."""
+    raw = db.get_profile(profile_id)
+    if not raw:
+        raise HTTPException(404, f"No profile {profile_id}")
+    return reporter.normalize_profile(raw)
+
+
+@app.get("/feed")
+def feed(profile_id: str, limit: int = Query(10, ge=1, le=50)):
+    """Pitches from every finished run, ranked for one reporter. Local ones
+    first. 404 for an unknown profile, which the website already handles."""
+    result = ranking.build_feed(profile_id, limit)
+    if result is None:
+        raise HTTPException(404, f"No profile {profile_id}")
+    return result
+
+
+@app.post("/profile/{profile_id}/rank", status_code=202)
+def rank_profile(profile_id: str, background: BackgroundTasks):
+    """Rate every pitch this reporter hasn't been rated on yet with Claude
+    (new pitches, or all of them after a profile change). The feed improves as
+    ratings arrive; without them it uses the free rule of thumb."""
+    if not db.get_profile(profile_id):
+        raise HTTPException(404, f"No profile {profile_id}")
+    if not config.RANK_WITH_CLAUDE:
+        raise HTTPException(409, "RANK_WITH_CLAUDE=0, so ranking uses the rule of thumb only")
+    background.add_task(_rank_in_background, profile_id)
+    return {"profile_id": profile_id, "status": "queued"}
+
+
+def _rank_in_background(profile_id):
+    try:
+        ranking.rank_profile(profile_id, pipeline.make_client())
+    except Exception:
+        logging.getLogger("api").exception("ranking failed for %s", profile_id)
 
 
 @app.post("/runs/{run_id}/export")
